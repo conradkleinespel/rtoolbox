@@ -1,3 +1,4 @@
+use std::mem::MaybeUninit;
 use std::ops::{Deref, DerefMut, Drop};
 use std::{ptr, sync::atomic};
 
@@ -19,17 +20,35 @@ impl SafeString {
     }
 
     pub fn into_inner(mut self) -> String {
+        self.wipe_unused();
         std::mem::take(&mut self.inner)
+    }
+
+    /// Like [`String::push`], but wipes the buffer it outgrows. Other methods that grow the
+    /// string, such as `push_str`, do not.
+    pub fn push(&mut self, c: char) {
+        if self.inner.len() + c.len_utf8() > self.inner.capacity() {
+            let mut grown = String::with_capacity((self.inner.capacity() * 2).max(8));
+            grown.push_str(&self.inner);
+            // Drops the old string, which wipes it.
+            *self = SafeString::from_string(grown);
+        }
+        self.inner.push(c);
+    }
+
+    /// Zeroes the buffer after the string, where removed characters remain.
+    fn wipe_unused(&mut self) {
+        // SAFETY: Only the bytes after the string change, so it stays valid UTF-8.
+        for byte in unsafe { self.inner.as_mut_vec() }.spare_capacity_mut() {
+            unsafe { ptr::write_volatile(byte, MaybeUninit::new(0)) };
+        }
     }
 }
 
 impl Drop for SafeString {
     fn drop(&mut self) {
-        let default = u8::default();
-
-        for c in unsafe { self.inner.as_bytes_mut() } {
-            unsafe { ptr::write_volatile(c, default) };
-        }
+        self.inner.clear();
+        self.wipe_unused();
 
         atomic::fence(atomic::Ordering::SeqCst);
         atomic::compiler_fence(atomic::Ordering::SeqCst);
